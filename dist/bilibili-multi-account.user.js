@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Multi-Account｜哔哩哔哩多账号管理
 // @namespace    bilibili.local.multi-account
-// @version      1.0.1
+// @version      1.0.2
 // @description  支持密码、短信、二维码登录，按主账号、记录观看、推荐和视频取流分别选择 B 站账号。
 // @author       Wow-CaiCai (https://github.com/Wow-CaiCai)
 // @homepageURL  https://github.com/Wow-CaiCai/bilibili-multi-account
