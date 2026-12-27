@@ -92,6 +92,7 @@ export function loginRequest(context, path, fields = null, query = {}) {
     identity ? 'https://api.bilibili.com' : 'https://passport.bilibili.com',
   );
   url.search = new URLSearchParams(query).toString();
+  const qr = !fields && path.startsWith('/x/passport-login/web/qrcode/');
   return new Promise((resolve, reject) => {
     let request,
       settled = false;
@@ -115,56 +116,78 @@ export function loginRequest(context, path, fields = null, query = {}) {
       return;
     }
     context.signal.addEventListener('abort', abort, { once: true });
-    try {
-      request = GM_xmlhttpRequest({
-        method: fields ? 'POST' : 'GET',
-        url: url.href,
-        anonymous: true,
-        redirect: 'error',
-        responseType: 'text',
-        cookie: Object.entries(context.cookies)
-          .map(([name, value]) => `${name}=${value}`)
-          .join('; '),
-        headers: {
-          Accept: 'application/json',
-          Referer: 'https://www.bilibili.com/',
-          Origin: 'https://www.bilibili.com',
-          ...(fields ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
-        },
-        data: fields ? new URLSearchParams(fields).toString() : undefined,
-        onload: (response) => {
-          if (settled) return;
-          try {
-            const final = new URL(response.finalUrl || url.href);
-            if (final.origin !== url.origin || final.pathname !== url.pathname)
-              throw new Error('登录接口发生重定向，请重试');
-            if (response.status !== 200) throw new Error(`登录请求失败（HTTP ${response.status}）`);
-            const body = JSON.parse(response.responseText || response.response);
-            if (body.code !== 0) throw loginError(body.code);
-            for (const line of String(response.responseHeaders || '').split(/\r?\n/)) {
-              if (!/^set-cookie:/i.test(line)) continue;
-              for (const entry of line
-                .replace(/^set-cookie:\s*/i, '')
-                .split(/,(?=\s*[A-Za-z0-9_-]+=)/)) {
-                const pair = /^\s*([A-Za-z0-9_-]+)=([^;]*)/.exec(entry);
-                if (pair) keepLoginCookie(context, pair[1], pair[2]);
+    const send = (minimal = false) => {
+      if (settled) return;
+      const failed = (error) => {
+        if (settled) return;
+        // Only classify known errors. Raw extension messages may include login URLs.
+        const reason = String(error?.error || error?.message || error?.statusText || error || '');
+        if (
+          /not (?:permitted|allowed|whitelisted)|denied|permission|@connect|forbidden/i.test(reason)
+        )
+          return finish(new Error(`脚本连接被拒绝，请在油猴中允许访问 ${url.hostname}`));
+        if (error?.status >= 400) return finish(new Error(`登录请求失败（HTTP ${error.status}）`));
+        if (/ERR_BLOCKED_BY_CLIENT/i.test(reason))
+          return finish(new Error(`浏览器或扩展拦截了 ${url.hostname} 请求`));
+        // Retry QR reads once without manually setting Origin and Referer.
+        // Keep the isolated jar and redirect policy on both attempts.
+        if (qr && !minimal) return queueMicrotask(() => send(true));
+        finish(new Error(`无法连接 ${url.hostname}，请检查网络和油猴的域名权限`));
+      };
+      try {
+        request = GM_xmlhttpRequest({
+          method: fields ? 'POST' : 'GET',
+          url: url.href,
+          anonymous: true,
+          redirect: 'error',
+          responseType: 'text',
+          cookie: Object.entries(context.cookies)
+            .map(([name, value]) => `${name}=${value}`)
+            .join('; '),
+          headers: {
+            Accept: 'application/json',
+            ...(!minimal && {
+              Referer: 'https://www.bilibili.com/',
+              Origin: 'https://www.bilibili.com',
+            }),
+            ...(fields ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+          },
+          data: fields ? new URLSearchParams(fields).toString() : undefined,
+          onload: (response) => {
+            if (settled) return;
+            try {
+              const final = new URL(response.finalUrl || url.href);
+              if (final.origin !== url.origin || final.pathname !== url.pathname)
+                throw new Error('登录接口发生重定向，请重试');
+              if (response.status !== 200)
+                throw new Error(`登录请求失败（HTTP ${response.status}）`);
+              const body = JSON.parse(response.responseText || response.response);
+              if (body.code !== 0) throw loginError(body.code);
+              for (const line of String(response.responseHeaders || '').split(/\r?\n/)) {
+                if (!/^set-cookie:/i.test(line)) continue;
+                for (const entry of line
+                  .replace(/^set-cookie:\s*/i, '')
+                  .split(/,(?=\s*[A-Za-z0-9_-]+=)/)) {
+                  const pair = /^\s*([A-Za-z0-9_-]+)=([^;]*)/.exec(entry);
+                  if (pair) keepLoginCookie(context, pair[1], pair[2]);
+                }
               }
+              if (!body.data || typeof body.data !== 'object')
+                throw new Error('登录接口返回异常，请重试');
+              finish(null, body.data);
+            } catch (error) {
+              finish(error instanceof SyntaxError ? new Error('登录接口返回异常，请重试') : error);
             }
-            if (!body.data || typeof body.data !== 'object')
-              throw new Error('登录接口返回异常，请重试');
-            finish(null, body.data);
-          } catch (error) {
-            finish(error instanceof SyntaxError ? new Error('登录接口返回异常，请重试') : error);
-          }
-        },
-        onerror: () =>
-          finish(new Error('登录请求失败，请检查网络及脚本的 passport.bilibili.com 权限')),
-        ontimeout: () => finish(new Error('登录请求超时，请重试')),
-        onabort: () => finish(new DOMException('登录已取消', 'AbortError')),
-      });
-    } catch (_) {
-      finish(new Error('无法发起登录请求，请检查脚本权限'));
-    }
+          },
+          onerror: failed,
+          ontimeout: () => finish(new Error('登录请求超时，请重试')),
+          onabort: () => finish(new DOMException('登录已取消', 'AbortError')),
+        });
+      } catch (error) {
+        failed(error);
+      }
+    };
+    send();
   });
 }
 export function loginCookies(context, data) {
