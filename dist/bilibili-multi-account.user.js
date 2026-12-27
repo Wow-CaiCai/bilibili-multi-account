@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Multi-Account｜哔哩哔哩多账号管理
 // @namespace    bilibili.local.multi-account
-// @version      1.0
+// @version      1.0.1
 // @description  支持密码、短信、二维码登录，按主账号、记录观看、推荐和视频取流分别选择 B 站账号。
 // @author       Wow-CaiCai (https://github.com/Wow-CaiCai)
 // @homepageURL  https://github.com/Wow-CaiCai/bilibili-multi-account
@@ -84,10 +84,6 @@
       "/x/web-interface/wbi/view",
       "/x/web-interface/view",
       "/x/web-interface/view/detail",
-      "/x/v2/reply",
-      "/x/v2/reply/main",
-      "/x/v2/reply/wbi/main",
-      "/x/v2/reply/reply",
       "/x/click-interface/web/heartbeat",
       "/x/click-interface/click/web/h5",
       "/x/v2/history/report",
@@ -1167,13 +1163,13 @@
         "overrideMimeType"
       ].map((k) => [k, xhrPrototype[k]])
     );
-    const instrumentedXHR = /* @__PURE__ */ new WeakSet();
-    function instrumentXHR(xhr) {
-      if (instrumentedXHR.has(xhr)) return xhr;
-      instrumentedXHR.add(xhr);
+    const active = /* @__PURE__ */ new WeakMap();
+    function createRequest(xhr, route, method, async) {
+      const request = {};
       const original = xhrOriginal;
-      let route, method, async, routed = false, task, generation = 0, mime = "";
-      let headers = new Headers(), result = null, ready = 0, decoded;
+      let routed = false, task, mime = "", result = null, ready = 0, decoded;
+      const headers = new Headers();
+      const isCurrent = () => active.get(xhr) === request && ready !== 0;
       const event = (name, progress = false) => xhr.dispatchEvent(
         progress ? new page.ProgressEvent(name, { lengthComputable: false }) : new page.Event(name)
       );
@@ -1193,104 +1189,67 @@
         }
         return decoded;
       };
-      const nativeGet = (name) => {
-        let prototype = xhrPrototype;
-        while (prototype) {
-          const getter = Object.getOwnPropertyDescriptor(prototype, name)?.get;
-          if (getter) return getter.call(xhr);
-          prototype = Object.getPrototypeOf(prototype);
+      request.read = (name, nativeGet) => {
+        if (!routed) return nativeGet?.call(xhr);
+        if (name === "readyState") return ready;
+        if (name === "status") return ready >= 2 ? result?.status || 0 : 0;
+        if (name === "statusText") return ready >= 2 ? result?.statusText || "" : "";
+        if (name === "responseURL") return ready >= 2 ? result?.finalUrl || route.url.href : "";
+        const type = xhr.responseType;
+        if (name === "responseText" && type && type !== "text")
+          throw new DOMException("responseType 非文本", "InvalidStateError");
+        if (name === "responseText") return ready >= 3 ? text() : "";
+        if (name === "responseXML" || name === "response" && type === "document") {
+          if (ready !== 4 || !result) return null;
+          const ct = mime || responseHeaders(result.responseHeaders).get("Content-Type") || "";
+          if (!/xml|html/i.test(ct)) return null;
+          return new page.DOMParser().parseFromString(
+            text(),
+            /html/i.test(ct) ? "text/html" : "application/xml"
+          );
         }
-        return void 0;
-      };
-      for (const name of [
-        "readyState",
-        "status",
-        "statusText",
-        "responseURL",
-        "response",
-        "responseText",
-        "responseXML"
-      ]) {
-        Object.defineProperty(xhr, name, {
-          configurable: true,
-          get() {
-            if (!routed) return nativeGet(name);
-            if (name === "readyState") return ready;
-            if (name === "status") return ready >= 2 ? result?.status || 0 : 0;
-            if (name === "statusText") return ready >= 2 ? result?.statusText || "" : "";
-            if (name === "responseURL") return ready >= 2 ? result?.finalUrl || route.url.href : "";
-            const type = xhr.responseType;
-            if (name === "responseText" && type && type !== "text")
-              throw new DOMException("responseType 非文本", "InvalidStateError");
-            if (name === "responseText") return ready >= 3 ? text() : "";
-            if (name === "responseXML" || name === "response" && type === "document") {
-              if (ready !== 4 || !result) return null;
-              const ct = mime || responseHeaders(result.responseHeaders).get("Content-Type") || "";
-              if (!/xml|html/i.test(ct)) return null;
-              return new page.DOMParser().parseFromString(
-                text(),
-                /html/i.test(ct) ? "text/html" : "application/xml"
-              );
-            }
-            if (ready !== 4 || !result) return type && type !== "text" ? null : "";
-            if (type === "arraybuffer") return result.response;
-            if (type === "blob")
-              return new page.Blob([result.response], {
-                type: mime || responseHeaders(result.responseHeaders).get("Content-Type") || ""
-              });
-            if (type === "json") {
-              try {
-                return JSON.parse(text());
-              } catch (_) {
-                return null;
-              }
-            }
-            return text();
+        if (ready !== 4 || !result) return type && type !== "text" ? null : "";
+        if (type === "arraybuffer") return result.response;
+        if (type === "blob")
+          return new page.Blob([result.response], {
+            type: mime || responseHeaders(result.responseHeaders).get("Content-Type") || ""
+          });
+        if (type === "json") {
+          try {
+            return JSON.parse(text());
+          } catch (_) {
+            return null;
           }
-        });
-      }
-      xhr.open = function(m, url, isAsync = true, user, password) {
-        ++generation;
-        task?.abort();
-        task = null;
-        routed = false;
-        result = null;
-        decoded = void 0;
-        ready = 0;
-        mime = "";
-        method = String(m).toUpperCase();
-        async = isAsync !== false;
-        route = target(url);
-        headers = new Headers();
-        return original.open.call(xhr, m, url, isAsync, user, password);
+        }
+        return text();
       };
-      xhr.setRequestHeader = function(k, v) {
+      request.dispose = () => task?.abort();
+      request.setRequestHeader = function(k, v) {
         original.setRequestHeader.call(xhr, k, v);
         headers.append(k, v);
       };
-      xhr.getAllResponseHeaders = function() {
+      request.getAllResponseHeaders = function() {
         if (!routed) return original.getAllResponseHeaders.call(xhr);
         return ready < 2 ? "" : [...responseHeaders(result?.responseHeaders)].map(([k, v]) => `${k}: ${v}\r
 `).join("");
       };
-      xhr.getResponseHeader = function(k) {
+      request.getResponseHeader = function(k) {
         return routed ? ready < 2 ? null : responseHeaders(result?.responseHeaders).get(k) : original.getResponseHeader.call(xhr, k);
       };
       const originalOverride = original.overrideMimeType;
-      xhr.overrideMimeType = function(value) {
+      request.overrideMimeType = function(value) {
         mime = String(value);
         return originalOverride.call(xhr, value);
       };
-      xhr.send = function(body) {
-        if (!route) return original.send.call(xhr, body);
+      request.send = function(body) {
         if (routed || xhr.readyState !== 1)
           throw new DOMException("请求状态不允许发送", "InvalidStateError");
         if (!async)
           throw new DOMException("多账号模式不支持同步 XHR，请停用脚本后重试", "NotSupportedError");
         routed = true;
         ready = 1;
-        const mine = generation;
         event("loadstart", true);
+        if (!isCurrent()) return;
         task = transport(route, {
           method,
           headers,
@@ -1299,50 +1258,81 @@
         });
         task.promise.then(
           (r) => {
-            if (mine !== generation) return;
+            if (!isCurrent()) return;
             result = r;
             change(2);
-            if (mine !== generation) return;
+            if (!isCurrent()) return;
             change(3);
-            if (mine !== generation) return;
+            if (!isCurrent()) return;
             event("progress", true);
-            if (mine !== generation) return;
+            if (!isCurrent()) return;
             change(4);
-            if (mine !== generation) return;
+            if (!isCurrent()) return;
             event("load", true);
-            event("loadend", true);
+            if (isCurrent()) event("loadend", true);
           },
           (error) => {
-            if (mine !== generation) return;
+            if (!isCurrent()) return;
             result = null;
             change(4);
+            if (!isCurrent()) return;
             event(
               error.name === "TimeoutError" ? "timeout" : error.name === "AbortError" ? "abort" : "error",
               true
             );
-            event("loadend", true);
+            if (isCurrent()) event("loadend", true);
           }
         );
       };
-      xhr.abort = function() {
+      request.abort = function() {
         if (!routed) return original.abort.call(xhr);
-        ++generation;
+        const pending = ready > 0 && ready < 4;
         task?.abort();
         result = null;
         decoded = void 0;
-        if (ready > 0 && ready < 4) {
+        if (pending) {
           change(4);
           event("abort", true);
           event("loadend", true);
         }
         ready = 0;
       };
-      return xhr;
+      return request;
     }
-    xhrPrototype.open = function(...args) {
-      const xhr = instrumentXHR(this);
-      return xhr.open(...args);
+    for (const name of [
+      "readyState",
+      "status",
+      "statusText",
+      "responseURL",
+      "response",
+      "responseText",
+      "responseXML"
+    ]) {
+      const descriptor = Object.getOwnPropertyDescriptor(xhrPrototype, name);
+      Object.defineProperty(xhrPrototype, name, {
+        ...descriptor,
+        configurable: true,
+        get() {
+          const request = active.get(this);
+          return request ? request.read(name, descriptor?.get) : descriptor?.get?.call(this);
+        }
+      });
+    }
+    xhrPrototype.open = function(method, url, ...rest) {
+      const route = target(url);
+      active.get(this)?.dispose();
+      active.delete(this);
+      if (route)
+        active.set(this, createRequest(this, route, String(method).toUpperCase(), rest[0] !== false));
+      return xhrOriginal.open.call(this, method, url, ...rest);
     };
+    for (const name of Object.keys(xhrOriginal)) {
+      if (name === "open") continue;
+      xhrPrototype[name] = function(...args) {
+        const request = active.get(this);
+        return request ? request[name](...args) : xhrOriginal[name].apply(this, args);
+      };
+    }
     if (nativeBeacon)
       page.navigator.sendBeacon = function(url, data) {
         const route = target(url);
@@ -6035,7 +6025,7 @@
       video: ["play", "orange"]
     };
     const descriptions = {
-      main: "点赞、投币、收藏、关注、发评论等",
+      main: "点赞、投币、收藏、关注、查看和发布评论等",
       heartbeat: "将观看历史记录到此账号",
       recommend: "根据此账号获取推荐内容",
       video: "使用此账号的权限获取视频流"

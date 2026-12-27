@@ -476,7 +476,7 @@ export function render() {
     video: ['play', 'orange'],
   };
   const descriptions = {
-    main: '点赞、投币、收藏、关注、发评论等',
+    main: '点赞、投币、收藏、关注、查看和发布评论等',
     heartbeat: '将观看历史记录到此账号',
     recommend: '根据此账号获取推荐内容',
     video: '使用此账号的权限获取视频流',

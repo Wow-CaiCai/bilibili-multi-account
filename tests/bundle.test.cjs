@@ -120,7 +120,10 @@ test('installable bundle preserves userscript permissions and package version', 
   const expected = fs
     .readFileSync(path.join(root, 'userscript.meta.js'), 'utf8')
     .trim()
-    .replace(/^(\/\/ @version\s+).*$/m, `$1${require('../package.json').version.replace(/\.0$/, '')}`);
+    .replace(
+      /^(\/\/ @version\s+).*$/m,
+      `$1${require('../package.json').version.replace(/\.0$/, '')}`,
+    );
   assert.ok(source.startsWith(expected + '\n'));
   assert.equal(source.match(/==UserScript==/g).length, 1);
   assert.ok(!source.includes('globalThis.hooks'));
@@ -165,4 +168,64 @@ test('top-frame document-start registers menu and waits for the document root', 
   assert.equal(menus[0][0], '哔哩哔哩账号管理');
   assert.equal(typeof menus[0][1], 'function');
   assert.equal(observers.length, 1);
+});
+
+test('browser navigation keeps page-installed XHR wrappers and native properties', () => {
+  const { existingXHR: xhr, requests } = setup();
+  const open = xhr.open;
+  const send = xhr.send;
+  let sent = false;
+  xhr.open = function (...args) {
+    return open.apply(this, args);
+  };
+  xhr.send = function (...args) {
+    sent = true;
+    return send.apply(this, args);
+  };
+  xhr.open('GET', 'https://api.bilibili.com/x/web-interface/nav');
+  xhr.send();
+  assert.equal(sent, true);
+  assert.equal(Object.hasOwn(xhr, 'responseText'), false);
+  assert.equal(requests.length, 0);
+});
+
+test('navigation and comments work through cached prototype methods and reused XHR', async () => {
+  const { page, existingXHR: xhr, requests, listeners, config } = setup();
+  listeners[0](
+    '',
+    null,
+    { ...config, roles: { ...config.roles, main: '123', heartbeat: '0' } },
+    true,
+  );
+  const { open, send, getResponseHeader } = page.XMLHttpRequest.prototype;
+  for (const path of ['/x/web-interface/nav', '/x/v2/reply/wbi/main?oid=7']) {
+    const url = 'https://api.bilibili.com' + path;
+    const done = new Promise((resolve) => xhr.addEventListener('loadend', resolve, { once: true }));
+    open.call(xhr, 'GET', url);
+    send.call(xhr);
+    await new Promise(setImmediate);
+    assert.equal(xhr.readyState, 4);
+    await done;
+    assert.equal(xhr.responseURL, url);
+    assert.equal(JSON.parse(xhr.responseText).code, 0);
+    assert.equal(getResponseHeader.call(xhr, 'content-type'), 'application/json');
+    assert.match(requests.at(-1).cookie, /DedeUserID=123/);
+  }
+  open.call(xhr, 'GET', 'https://example.com/');
+  assert.equal(xhr.readyState, 1);
+  assert.equal(getResponseHeader.call(xhr, 'content-type'), null);
+});
+
+test('comment lists and replies use the same account as posting, independent of history', async () => {
+  const { page, requests, listeners, config } = setup();
+  listeners[0](
+    '',
+    null,
+    { ...config, roles: { ...config.roles, main: '123', heartbeat: '0' } },
+    true,
+  );
+  for (const suffix of ['', '/main', '/wbi/main', '/reply', '/add']) {
+    await page.fetch('https://api.bilibili.com/x/v2/reply' + suffix);
+    assert.match(requests.at(-1).cookie, /DedeUserID=123/);
+  }
 });
